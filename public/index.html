@@ -14,18 +14,21 @@
       <span class="cloud-label">CLOUD BROWSER</span>
     </header>
     <section class="browser">
-      <div class="tab-row"><div class="tab"><span class="tab-icon">◎</span><span id="tabTitle">New tab</span></div><span class="tab-plus">+</span></div>
+      <div class="tab-row">
+        <div class="tabs" id="tabs" aria-label="Open browser tabs"></div>
+        <button class="tab-plus" id="newTab" type="button" title="New tab" aria-label="Open new tab">+</button>
+      </div>
       <div class="toolbar">
-        <button class="tool" id="back" title="Back">‹</button>
-        <button class="tool" id="forward" title="Forward">›</button>
-        <button class="tool" id="reload" title="Reload">↻</button>
-        <button class="tool home" id="home" title="Home">⌂</button>
+        <button class="tool" id="back" title="Back" aria-label="Back">‹</button>
+        <button class="tool" id="forward" title="Forward" aria-label="Forward">›</button>
+        <button class="tool" id="reload" title="Reload" aria-label="Reload">↻</button>
+        <button class="tool home" id="home" title="Home" aria-label="Home">⌂</button>
         <form id="addressForm" class="address-wrap">
           <span class="lock">⌑</span>
-          <input id="address" autocomplete="off" spellcheck="false" placeholder="Search Google or enter a URL">
+          <input id="address" autocomplete="off" spellcheck="false" placeholder="Search DuckDuckGo or enter a URL">
           <button type="submit" class="go">Go</button>
         </form>
-        <button class="tool" id="fullscreen" title="Fullscreen">⛶</button>
+        <button class="tool" id="fullscreen" title="Fullscreen" aria-label="Fullscreen">⛶</button>
       </div>
       <div class="status-line"><span class="status-dot"></span><span id="status">Connecting to cloud browser…</span><span id="loading" class="hidden">Loading</span></div>
       <div class="viewport" id="viewport">
@@ -34,7 +37,7 @@
           <h1>Your browser, your window.</h1>
           <p>A real Chromium browser running in the cloud.</p>
           <div class="quick-search">
-            <button data-url="https://www.google.com">Google</button>
+            <button data-url="https://duckduckgo.com/">DuckDuckGo</button>
             <button data-url="https://www.wikipedia.org">Wikipedia</button>
             <button data-url="https://www.youtube.com">YouTube</button>
           </div>
