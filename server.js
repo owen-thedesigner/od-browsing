@@ -8,15 +8,20 @@ const app = express();
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: "/browser" });
 const PORT = Number(process.env.PORT || 3000);
-const START_URL = "https://www.google.com";
+const START_URL = "https://duckduckgo.com/";
 
 let browser;
 let context;
-let page;
+let tabs = [];
+let activeTabId = null;
+let nextTabNumber = 1;
 let frameBusy = false;
+let shuttingDown = false;
 
 app.use(express.static(path.join(__dirname, "public")));
-app.get("/health", (_req, res) => res.json({ ok: true, browserReady: !!page }));
+app.get("/health", (_req, res) => {
+  res.json({ ok: true, browserReady: !!(browser && browser.isConnected()), tabs: tabs.length });
+});
 
 function normalizeUrl(input) {
   let value = String(input || "").trim();
@@ -24,7 +29,7 @@ function normalizeUrl(input) {
   if (!/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(value)) {
     value = value.includes(".") && !value.includes(" ")
       ? "https://" + value
-      : "https://www.google.com/search?q=" + encodeURIComponent(value);
+      : START_URL + "?q=" + encodeURIComponent(value);
   }
   const url = new URL(value);
   if (!["http:", "https:"].includes(url.protocol)) {
@@ -33,16 +38,75 @@ function normalizeUrl(input) {
   return url.toString();
 }
 
+function getActiveTab() {
+  return tabs.find(tab => tab.id === activeTabId && !tab.page.isClosed()) || null;
+}
+
+function registerPage(nextPage, activate = true) {
+  let tab = tabs.find(item => item.page === nextPage);
+  if (tab) {
+    if (activate) activeTabId = tab.id;
+    return tab;
+  }
+
+  tab = { id: "tab-" + nextTabNumber++, page: nextPage };
+  tabs.push(tab);
+  if (activate || !activeTabId) activeTabId = tab.id;
+
+  nextPage.setDefaultTimeout(15000);
+  nextPage.on("framenavigated", frame => {
+    if (frame === nextPage.mainFrame()) broadcastState();
+  });
+  nextPage.on("close", () => {
+    const wasActive = activeTabId === tab.id;
+    tabs = tabs.filter(item => item.id !== tab.id);
+    if (wasActive) activeTabId = tabs.length ? tabs[tabs.length - 1].id : null;
+
+    if (!tabs.length && context && !shuttingDown) {
+      context.newPage()
+        .then(page => {
+          registerPage(page, true);
+          return page.goto(START_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+        })
+        .then(() => broadcastState())
+        .catch(error => console.error("Could not open replacement tab:", error.message));
+    } else {
+      broadcastState();
+    }
+  });
+
+  return tab;
+}
+
 async function ensureBrowser() {
-  if (page && !page.isClosed()) return;
+  if (browser && browser.isConnected() && context) {
+    const current = getActiveTab();
+    if (current) return current.page;
+
+    const nextPage = await context.newPage();
+    registerPage(nextPage, true);
+    await nextPage.goto(START_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+    return nextPage;
+  }
+
+  tabs = [];
+  activeTabId = null;
   browser = await chromium.launch({
     headless: true,
     args: ["--no-sandbox", "--disable-dev-shm-usage"]
   });
   context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  page = await context.newPage();
-  page.setDefaultTimeout(15000);
-  await page.goto(START_URL, { waitUntil: "domcontentloaded" });
+
+  // Every new Chromium page becomes a browser tab and is selected automatically.
+  context.on("page", nextPage => {
+    registerPage(nextPage, true);
+    broadcastState();
+  });
+
+  const firstPage = await context.newPage();
+  registerPage(firstPage, true);
+  await firstPage.goto(START_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+  return firstPage;
 }
 
 function send(ws, type, data = {}) {
@@ -50,28 +114,46 @@ function send(ws, type, data = {}) {
 }
 
 async function sendState(ws) {
-  if (!page || page.isClosed()) return;
+  const liveTabs = tabs.filter(tab => !tab.page.isClosed());
+  if (!liveTabs.length) return;
+
+  const tabDetails = await Promise.all(liveTabs.map(async tab => ({
+    id: tab.id,
+    title: await tab.page.title().catch(() => "New tab"),
+    url: tab.page.url()
+  })));
+
+  const current = getActiveTab();
+  const activeDetails = tabDetails.find(tab => current && tab.id === current.id) || tabDetails[0];
   send(ws, "state", {
-    url: page.url(),
-    title: await page.title().catch(() => "OD Browser")
+    tabs: tabDetails,
+    activeTabId: activeDetails.id,
+    url: activeDetails.url,
+    title: activeDetails.title
   });
 }
 
 async function broadcastState() {
-  for (const client of wss.clients) await sendState(client);
+  await Promise.all(Array.from(wss.clients, client => sendState(client).catch(() => {})));
 }
 
 async function captureFrame() {
-  if (!page || page.isClosed() || frameBusy || wss.clients.size === 0) return;
+  const current = getActiveTab();
+  if (!current || frameBusy || wss.clients.size === 0) return;
+
   frameBusy = true;
   try {
-    const image = await page.screenshot({ type: "jpeg", quality: 62, timeout: 5000 });
-    const payload = JSON.stringify({ type: "frame", image: image.toString("base64") });
+    const image = await current.page.screenshot({ type: "jpeg", quality: 62, timeout: 5000 });
+    const payload = JSON.stringify({
+      type: "frame",
+      tabId: current.id,
+      image: image.toString("base64")
+    });
     for (const client of wss.clients) {
       if (client.readyState === client.OPEN) client.send(payload);
     }
   } catch (_) {
-    // Ignore screenshots taken during navigation.
+    // Screenshots can fail briefly while a page is navigating or closing.
   } finally {
     frameBusy = false;
   }
@@ -91,8 +173,40 @@ wss.on("connection", async ws => {
   ws.on("message", async raw => {
     let message;
     try { message = JSON.parse(raw.toString()); } catch { return; }
+
     try {
-      if (!page || page.isClosed()) await ensureBrowser();
+      if (message.action === "new-tab") {
+        const newPage = await context.newPage();
+        registerPage(newPage, true);
+        await newPage.goto(START_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+        await broadcastState();
+        return;
+      }
+
+      if (message.action === "switch-tab") {
+        const requested = tabs.find(tab => tab.id === message.tabId && !tab.page.isClosed());
+        if (!requested) throw new Error("That tab is no longer open.");
+        activeTabId = requested.id;
+        await broadcastState();
+        return;
+      }
+
+      if (message.action === "close-tab") {
+        const target = tabs.find(tab => tab.id === (message.tabId || activeTabId));
+        if (!target) return;
+        await target.page.close();
+        await broadcastState();
+        return;
+      }
+
+      const current = getActiveTab();
+      if (!current) {
+        await ensureBrowser();
+      }
+      const active = getActiveTab();
+      if (!active) throw new Error("The browser tab is not ready.");
+      const page = active.page;
+
       switch (message.action) {
         case "navigate":
           send(ws, "loading", { value: true });
@@ -113,7 +227,7 @@ wss.on("connection", async ws => {
           await broadcastState();
           break;
         case "home":
-          await page.goto(START_URL, { waitUntil: "domcontentloaded" });
+          await page.goto(START_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
           await broadcastState();
           break;
         case "click":
@@ -128,7 +242,9 @@ wss.on("connection", async ws => {
           }
           break;
         case "type":
-          if (typeof message.text === "string") await page.keyboard.insertText(message.text.slice(0, 1500));
+          if (typeof message.text === "string") {
+            await page.keyboard.insertText(message.text.slice(0, 1500));
+          }
           break;
       }
     } catch (error) {
@@ -147,6 +263,7 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 
 async function shutdown() {
+  shuttingDown = true;
   if (browser) await browser.close().catch(() => {});
   server.close(() => process.exit(0));
 }
